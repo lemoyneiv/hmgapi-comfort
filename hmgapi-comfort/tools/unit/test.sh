@@ -7,5 +7,6 @@ javac --release 8 -Xlint:-options -d "$T" \
     "$MOD/app/java/dev/lemoyne/comfort/ComfortConfig.java" \
     "$MOD/app/java/dev/lemoyne/comfort/ComfortPolicy.java" \
     "$MOD/app/java/dev/lemoyne/comfort/OccupantSignalProbe.java" \
+    "$MOD/app/java/dev/lemoyne/comfort/StandaloneVehicleBridge.java" \
     "$HERE/ComfortPolicyTest.java"
 java -cp "$T" dev.lemoyne.comfort.ComfortPolicyTest

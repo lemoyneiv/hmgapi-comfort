@@ -49,6 +49,7 @@ public final class MainActivity extends Activity implements ComfortEngine.Listen
     private float latestAmbientF = Float.NaN;
     private float latestAmbientC = Float.NaN;
     private boolean latestMetric;
+    private boolean latestStandalone;
     private OccupantSignalProbe.PassengerPresence latestPresence =
             OccupantSignalProbe.PassengerPresence.UNAVAILABLE;
     private OccupantSignalProbe.CabinState latestCabin =
@@ -86,6 +87,7 @@ public final class MainActivity extends Activity implements ComfortEngine.Listen
     private TextView lblClimateStatus;
     private TextView lblClimateTime;
     private ComfortWidgets.M3Switch swWelcome;
+    private TextView lblWelcomeSub;
     private LinearLayout welcomeDelayRow;
     private TextView lblWelcomeDelay;
 
@@ -136,6 +138,7 @@ public final class MainActivity extends Activity implements ComfortEngine.Listen
         current = initSnap.config;
         latestCaps = initSnap.seatCaps;
         latestMetric = initSnap.metricUnits;
+        latestStandalone = initSnap.standaloneMode;
         engine.ensureStarted();
         setContentView(buildRoot());
         applyHardwareCapabilities();
@@ -277,7 +280,9 @@ public final class MainActivity extends Activity implements ComfortEngine.Listen
         View tempSpacer = new View(this);
         tempRow.addView(tempSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
-        lblConnChip = statusChip("Waiting · HMG-API", SURFACE_HIGH, ON_SURFACE_VAR);
+        lblConnChip = statusChip(
+                latestStandalone ? "Waiting · NEMESIS" : "Waiting · HMG-API",
+                SURFACE_HIGH, ON_SURFACE_VAR);
         lblConnChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         lblConnChip.setPadding(d(8), d(4), d(8), d(4));
         tempRow.addView(lblConnChip);
@@ -517,11 +522,13 @@ public final class MainActivity extends Activity implements ComfortEngine.Listen
                 save(current.withWelcomeDismiss(checked));
             }
         });
-        startupCard.addView(switchRow(
+        TextView[] welcomeSubOut = new TextView[1];
+        startupCard.addView(switchRowRefs(
                 ComfortIcons.SHIELD_CHECK, PRIMARY_CONT, ON_PRIMARY_CONT,
                 "Auto-dismiss startup safety notice",
-                "Confirms the Park safety screen on cold boot and QuickBoot wake (requires HMG-API startup notice permission)",
-                swWelcome));
+                welcomeSubText(latestStandalone),
+                swWelcome, welcomeSubOut));
+        lblWelcomeSub = welcomeSubOut[0];
 
         startupCard.addView(hairline(10));
 
@@ -988,11 +995,18 @@ public final class MainActivity extends Activity implements ComfortEngine.Listen
         }
         boolean ventSupported = latestCaps.isFrontVentSupported();
 
-        // HMG-API connection status pill
+        if (s.standaloneMode != latestStandalone) {
+            latestStandalone = s.standaloneMode;
+            if (lblWelcomeSub != null) {
+                lblWelcomeSub.setText(welcomeSubText(latestStandalone));
+            }
+        }
+        // Runtime connection status pill (HMG-API or standalone NEMESIS)
+        String modeTag = s.standaloneMode ? "NEMESIS" : "HMG-API";
         if (s.connected) {
-            styleChip(lblConnChip, "Connected · HMG-API", OK_CONT, ON_OK_CONT);
+            styleChip(lblConnChip, "Connected · " + modeTag, OK_CONT, ON_OK_CONT);
         } else {
-            styleChip(lblConnChip, "Waiting · HMG-API", SURFACE_HIGH, ON_SURFACE_VAR);
+            styleChip(lblConnChip, "Waiting · " + modeTag, SURFACE_HIGH, ON_SURFACE_VAR);
         }
 
         // Ambient temperature (respecting vehicle °C vs °F unit setting)
@@ -1181,8 +1195,20 @@ public final class MainActivity extends Activity implements ComfortEngine.Listen
         return row;
     }
 
+    private static String welcomeSubText(boolean standalone) {
+        return standalone
+                ? "Confirms the Park safety screen on cold boot and QuickBoot wake"
+                : "Confirms the Park safety screen on cold boot and QuickBoot wake (requires HMG-API startup notice permission)";
+    }
+
     private LinearLayout switchRow(int iconKind, int badgeBg, int badgeFg,
                                    String title, String subtitle, ComfortWidgets.M3Switch sw) {
+        return switchRowRefs(iconKind, badgeBg, badgeFg, title, subtitle, sw, null);
+    }
+
+    private LinearLayout switchRowRefs(int iconKind, int badgeBg, int badgeFg,
+                                       String title, String subtitle, ComfortWidgets.M3Switch sw,
+                                       TextView[] outSub) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1192,8 +1218,13 @@ public final class MainActivity extends Activity implements ComfortEngine.Listen
         textCol.setOrientation(LinearLayout.VERTICAL);
         textCol.setPadding(d(12), 0, d(10), 0);
         textCol.addView(label(title, 14.5f, ON_SURFACE, true));
+        TextView tvSub = null;
         if (subtitle != null && !subtitle.isEmpty()) {
-            textCol.addView(label(subtitle, 12f, ON_SURFACE_VAR, false));
+            tvSub = label(subtitle, 12f, ON_SURFACE_VAR, false);
+            textCol.addView(tvSub);
+        }
+        if (outSub != null && outSub.length > 0) {
+            outSub[0] = tvSub;
         }
         row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         row.addView(sw);

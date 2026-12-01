@@ -31,7 +31,6 @@ public final class ComfortEngine {
     private static final String MOD_ID = "hmgapi-comfort";
     private static final String HW_PREFS = "comfort_hw_caps";
     private static final File STATE_FILE = new File("/data/hmgapi/public/state.json");
-    private static final File OPENLINK_BT_FILE = new File("/dev/.openlink-bt");
     private static final long COLD_BOOT_UPTIME_GUARD_MS = 26_000L;
     static final String[] READ_KEYS = {
         "hv.ready", "gear.park", "charging", "outside_temp_f", "outside_temp", "wheel_heat",
@@ -55,6 +54,7 @@ public final class ComfortEngine {
         public final boolean connected;
         public final boolean metricUnits;
         public final long configSeq;
+        public final boolean standaloneMode;
 
         Snapshot(
                 ComfortConfig config,
@@ -66,7 +66,7 @@ public final class ComfortEngine {
                 String lastWelcomeStatus,
                 boolean connected) {
             this(config, readings, passengerPresence, cabinState, seatCaps,
-                    lastClimateStatus, lastWelcomeStatus, connected, false, 0L);
+                    lastClimateStatus, lastWelcomeStatus, connected, false, 0L, false);
         }
 
         Snapshot(
@@ -80,7 +80,7 @@ public final class ComfortEngine {
                 boolean connected,
                 boolean metricUnits) {
             this(config, readings, passengerPresence, cabinState, seatCaps,
-                    lastClimateStatus, lastWelcomeStatus, connected, metricUnits, 0L);
+                    lastClimateStatus, lastWelcomeStatus, connected, metricUnits, 0L, false);
         }
 
         Snapshot(
@@ -94,6 +94,22 @@ public final class ComfortEngine {
                 boolean connected,
                 boolean metricUnits,
                 long configSeq) {
+            this(config, readings, passengerPresence, cabinState, seatCaps,
+                    lastClimateStatus, lastWelcomeStatus, connected, metricUnits, configSeq, false);
+        }
+
+        Snapshot(
+                ComfortConfig config,
+                Map<String, String> readings,
+                OccupantSignalProbe.PassengerPresence passengerPresence,
+                OccupantSignalProbe.CabinState cabinState,
+                OccupantSignalProbe.SeatCapabilities seatCaps,
+                String lastClimateStatus,
+                String lastWelcomeStatus,
+                boolean connected,
+                boolean metricUnits,
+                long configSeq,
+                boolean standaloneMode) {
             this.config = config;
             this.readings = readings;
             this.passengerPresence = passengerPresence == null
@@ -110,6 +126,7 @@ public final class ComfortEngine {
             this.connected = connected;
             this.metricUnits = metricUnits;
             this.configSeq = configSeq;
+            this.standaloneMode = standaloneMode;
         }
     }
 
@@ -201,6 +218,7 @@ public final class ComfortEngine {
     private volatile String lastClimateStatus = "Waiting for vehicle start";
     private volatile String lastWelcomeStatus = "Armed for startup";
     private volatile boolean connected;
+    private volatile boolean standaloneMode;
     private volatile boolean running;
     private volatile boolean reloadSettings = true;
     private volatile boolean forceClimateRun;
@@ -224,10 +242,29 @@ public final class ComfortEngine {
 
     private ComfortEngine(Context appContext) {
         this.appContext = appContext;
+        this.standaloneMode = !StandaloneVehicleBridge.isHmgApiComfortActive();
         this.seatCaps = loadCachedSeatCapabilities(appContext);
         this.tempUnit = loadCachedTempUnit(appContext);
-        refreshFromPublicStateFile();
+        if (this.standaloneMode) {
+            loadLocalStandaloneSettings();
+        } else {
+            refreshFromPublicStateFile();
+        }
         this.reloadSettings = true;
+    }
+
+    private File localStandaloneSettingsFile() {
+        return appContext == null ? null : new File(appContext.getFilesDir(), "settings.json");
+    }
+
+    private void loadLocalStandaloneSettings() {
+        File f = localStandaloneSettingsFile();
+        String raw = StandaloneVehicleBridge.readFileUtf8(f);
+        if (!raw.isEmpty()) {
+            try {
+                this.config = parseConfig(new JSONObject(raw));
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static OccupantSignalProbe.SeatCapabilities loadCachedSeatCapabilities(Context ctx) {
@@ -352,7 +389,7 @@ public final class ComfortEngine {
         }
         return new Snapshot(cfg, new LinkedHashMap<String, String>(lastReadings),
                 lastPassengerPresence, lastCabinState, seatCaps,
-                lastClimateStatus, lastWelcomeStatus, connected, isMetricUnits(), seq);
+                lastClimateStatus, lastWelcomeStatus, connected, isMetricUnits(), seq, standaloneMode);
     }
 
     /**
@@ -420,9 +457,16 @@ public final class ComfortEngine {
 
             try {
                 JSONObject payload = toJson(toWrite);
+                String payloadText = payload.toString();
+                StandaloneVehicleBridge.writeAtomicUtf8(localStandaloneSettingsFile(), payloadText);
+                boolean useHmg = StandaloneVehicleBridge.isHmgApiComfortActive();
                 for (int attempt = 0; attempt < 2; attempt++) {
                     try {
-                        HmgApi.connect().timeout(3000).saveSettings(payload);
+                        if (useHmg) {
+                            HmgApi.connect().timeout(3000).saveSettings(payload);
+                        } else {
+                            occupancyClient.saveStandaloneSettings(payloadText);
+                        }
                         break;
                     } catch (Throwable err) {
                         if (attempt == 0 && syncGuard.msUntilNextSave(SystemClock.elapsedRealtime()) < 0L) {
@@ -532,8 +576,32 @@ public final class ComfortEngine {
         return mobisAwake && isDisplayOn();
     }
 
+    private static final class CommandRefusalException extends IOException {
+        CommandRefusalException(String msg) {
+            super(msg);
+        }
+    }
+
+    private String dispatchCommand(HmgApi api, String cmd, String... args) throws IOException {
+        if (api != null) {
+            try {
+                return api.command(cmd, args);
+            } catch (HmgApi.HmgApiException e) {
+                throw new CommandRefusalException(e.getMessage());
+            }
+        }
+        String wire = occupancyClient.executeVehicleCommand(cmd, args);
+        if (wire != null && wire.startsWith("OK:")) {
+            return wire.substring(3);
+        }
+        String err = (wire != null && wire.startsWith("ERR:")) ? wire.substring(4) : "vehicle bridge unavailable";
+        throw new CommandRefusalException(err);
+    }
+
     private OccupantSignalProbe.CabinState readMergedTelemetry(HmgApi api) throws IOException {
-        Map<String, String> raw = readVehicleReadings(api, READ_KEYS);
+        Map<String, String> raw = api != null
+                ? readVehicleReadings(api, READ_KEYS)
+                : occupancyClient.queryVehicleReadings();
         OccupantSignalProbe.CabinState cabin = occupancyClient.queryCabinState();
         if (cabin == null) {
             cabin = OccupantSignalProbe.CabinState.UNAVAILABLE;
@@ -609,13 +677,13 @@ public final class ComfortEngine {
         boolean firstColdTick = true;
         while (running) {
             try {
-                // Dormant standby: zero @hmgapi IPC and zero OEM Binder queries while screen is off / silent wake
-                boolean darkStandby = !uiForeground
+                // Dormant standby: zero IPC and zero OEM Binder queries while screen is off / silent wake
+                boolean dormantStandby = !uiForeground
                         && !forceClimateRun
                         && !forceWelcomeRun
                         && !"1".equals(lastReadings.get("hv.ready"))
-                        && (OPENLINK_BT_FILE.isFile() || (!mobisAwake && !isDisplayOn()));
-                if (darkStandby) {
+                        && (!mobisAwake && !isDisplayOn());
+                if (dormantStandby) {
                     waitQuietly(15_000L);
                     continue;
                 }
@@ -651,7 +719,10 @@ public final class ComfortEngine {
                 welcomeTracker.onSuspendCheck(sleepGap, now);
                 welcomeTracker.onWakeSeqCheck(wakeSeq, now);
 
-                if (refreshFromPublicStateFile()) {
+                boolean useHmgApi = StandaloneVehicleBridge.isHmgApiComfortActive();
+                standaloneMode = !useHmgApi;
+
+                if (useHmgApi && refreshFromPublicStateFile()) {
                     connected = false;
                     notifyListeners();
                     waitQuietly(5000L);
@@ -661,7 +732,7 @@ public final class ComfortEngine {
                 if (firstColdTick) {
                     firstColdTick = false;
                     if (!forceWelcomeRun && occupancyClient.pingDaemon()) {
-                        // WelcomeDaemon already owns cold-boot dismissal; skip duplicate @hmgapi command
+                        // WelcomeDaemon already owns cold-boot dismissal; skip duplicate command
                         welcomeTracker.markDone();
                         lastWelcomeStatus = stamp("Dismissed on start (fast-path)");
                     }
@@ -676,27 +747,38 @@ public final class ComfortEngine {
                     }
                 }
 
-                HmgApi api = HmgApi.connect().timeout(5000);
-                if (!connected) {
-                    HmgApi.Result who;
-                    try {
-                        who = api.call("whoami");
-                    } catch (IOException e) {
+                HmgApi api = null;
+                if (useHmgApi) {
+                    api = HmgApi.connect().timeout(5000);
+                    if (!connected) {
+                        HmgApi.Result who;
+                        try {
+                            who = api.call("whoami");
+                        } catch (IOException e) {
+                            connected = false;
+                            notifyListeners();
+                            waitQuietly(1500L);
+                            continue;
+                        }
+                        String whoText = who.text == null ? "" : who.text.trim();
+                        if (who.code == 13) {
+                            connected = false;
+                            notifyListeners();
+                            waitQuietly(5000L);
+                            continue;
+                        }
+                        if (who.code != 0 || "root".equals(whoText) || whoText.isEmpty()) {
+                            // Transient hmgapid MAX_WORKERS busy (code 75): back off briefly without dropping state
+                            waitQuietly(800L);
+                            continue;
+                        }
+                        connected = true;
+                    }
+                } else {
+                    if (!occupancyClient.pingDaemon()) {
                         connected = false;
                         notifyListeners();
                         waitQuietly(1500L);
-                        continue;
-                    }
-                    String whoText = who.text == null ? "" : who.text.trim();
-                    if (who.code == 13) {
-                        connected = false;
-                        notifyListeners();
-                        waitQuietly(5000L);
-                        continue;
-                    }
-                    if (who.code != 0 || "root".equals(whoText) || whoText.isEmpty()) {
-                        // Transient hmgapid MAX_WORKERS busy (code 75): back off briefly without dropping state
-                        waitQuietly(800L);
                         continue;
                     }
                     connected = true;
@@ -708,7 +790,25 @@ public final class ComfortEngine {
                     } else {
                         long seqBefore = syncGuard.getConfigSeq();
                         try {
-                            ComfortConfig parsed = parseConfig(api.settings());
+                            JSONObject settingsObj;
+                            if (api != null) {
+                                settingsObj = api.settings();
+                            } else {
+                                String remoteJson = occupancyClient.queryStandaloneSettings();
+                                if (remoteJson == null || remoteJson.trim().isEmpty() || "{}".equals(remoteJson.trim())) {
+                                    String localJson = StandaloneVehicleBridge.readFileUtf8(localStandaloneSettingsFile());
+                                    if (!localJson.isEmpty() && !"{}".equals(localJson)) {
+                                        occupancyClient.saveStandaloneSettings(localJson);
+                                        remoteJson = localJson;
+                                    }
+                                } else {
+                                    StandaloneVehicleBridge.writeAtomicUtf8(localStandaloneSettingsFile(), remoteJson);
+                                }
+                                settingsObj = (remoteJson == null || remoteJson.isEmpty())
+                                        ? new JSONObject()
+                                        : new JSONObject(remoteJson);
+                            }
+                            ComfortConfig parsed = parseConfig(settingsObj);
                             synchronized (syncGuard) {
                                 if (syncGuard.canApplyDirectSettings(seqBefore)) {
                                     config = parsed;
@@ -716,7 +816,7 @@ public final class ComfortEngine {
                                 }
                                 reloadSettings = false;
                             }
-                        } catch (IOException e) {
+                        } catch (Throwable e) {
                             Log.w(TAG, "[hmgapi-comfort] settings read retry later: " + e);
                         }
                     }
@@ -819,13 +919,13 @@ public final class ComfortEngine {
 
     private void handleWelcome(HmgApi api, boolean manual) {
         try {
-            String res = api.command("startup_notice", "dismiss");
+            String res = dispatchCommand(api, "startup_notice", "dismiss");
             welcomeTracker.markDone();
             welcomeAttempts = 0;
             outOfParkWelcomeChecks = 0;
             lastWelcomeStatus = stamp("Dismissed (" + res + ")");
             Log.i(TAG, "[hmgapi-comfort] startup_notice dismiss -> " + res);
-        } catch (HmgApi.HmgApiException e) {
+        } catch (CommandRefusalException e) {
             String msg = e.getMessage() == null ? "" : e.getMessage();
             if (msg.contains("once per start")) {
                 welcomeTracker.markDone();
@@ -836,7 +936,9 @@ public final class ComfortEngine {
             } else if ((msg.contains("isn't in P") || msg.contains("not in P")) && !manual) {
                 Map<String, String> pCheck = lastReadings;
                 try {
-                    pCheck = api.vehicle("gear.park", "hv.ready");
+                    pCheck = api != null
+                            ? api.vehicle("gear.park", "hv.ready")
+                            : occupancyClient.queryVehicleReadings();
                 } catch (Throwable ignored) {}
                 if (ComfortPolicy.isConfirmedOutOfPark(pCheck)) {
                     outOfParkWelcomeChecks++;
@@ -1070,17 +1172,17 @@ public final class ComfortEngine {
             for (ComfortPolicy.Action act : pending) {
                 ComfortPolicy.Action actual = act;
                 try {
-                    api.command(act.command, act.args());
+                    dispatchCommand(api, act.command, act.args());
                     candidates.add(actual);
-                } catch (HmgApi.HmgApiException e) {
+                } catch (CommandRefusalException e) {
                     String msg = e.getMessage() == null ? "" : e.getMessage();
                     if (msg.contains("two levels") && "medium".equals(act.level)) {
                         actual = new ComfortPolicy.Action(
                                 act.command, act.target, ComfortPolicy.fallbackTwoStep(act.level));
                         try {
-                            api.command(actual.command, actual.args());
+                            dispatchCommand(api, actual.command, actual.args());
                             candidates.add(actual);
-                        } catch (HmgApi.HmgApiException e2) {
+                        } catch (CommandRefusalException e2) {
                             String msg2 = e2.getMessage() == null ? "" : e2.getMessage();
                             if (ComfortPolicy.isPermanentCommandRefusal(msg2)) {
                                 hadPermanentRefusal = true;

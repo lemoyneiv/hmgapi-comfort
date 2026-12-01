@@ -1,15 +1,25 @@
 #!/system/bin/sh
 # Open the Comfort & Startup app from NEMESIS Manager, installing its APK first if needed.
+HERE=${0%/*}
 MOD=${ROOT:-}/data/hmgapi/mods/hmgapi-comfort
+STANDALONE=${HERE}/..
 say() { echo "Comfort: $1"; }
 [ "$(getprop sys.boot_completed)" = 1 ] || { say "Android isn't up yet: try again in a minute"; exit 1; }
 case "$(pm path dev.lemoyne.comfort 2>/dev/null)" in
     package:*) ;;
     *)
         A=$MOD/app/Comfort.apk
+        [ -f "$A" ] || A=$STANDALONE/app/Comfort.apk
+        [ -f "$A" ] || A=${ROOT:-}/data/nemesis/apps/comfort.gen5w/app/Comfort.apk
         [ -f "$A" ] || { say "the app isn't on this unit: install Comfort & Startup again"; exit 1; }
         setprop sys.boot_completed 0
         r=$(pm install -r "$A" 2>&1)
+        case "$r" in
+            *Success*) ;;
+            *INCOMPATIBLE*|*INCONSISTENT*|*SIGNATURE*)
+                pm uninstall dev.lemoyne.comfort >/dev/null 2>&1
+                r=$(pm install -r "$A" 2>&1) ;;
+        esac
         setprop sys.boot_completed 1
         case "$r" in
             *Success*) say "installed the app" ;;

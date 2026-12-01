@@ -631,12 +631,21 @@ public final class OccupantSignalProbe {
 
     public static final class LoopbackServer {
         private final OccupantSignalProbe probe;
+        private final StandaloneVehicleBridge standaloneBridge;
         private final ServerSocket serverSocket;
         private volatile boolean running = true;
         private volatile long lastClientNano = 0L;
 
         public LoopbackServer(OccupantSignalProbe probe, int port) throws IOException {
+            this(probe, port, null);
+        }
+
+        public LoopbackServer(
+                OccupantSignalProbe probe,
+                int port,
+                StandaloneVehicleBridge standaloneBridge) throws IOException {
             this.probe = probe;
+            this.standaloneBridge = standaloneBridge;
             this.serverSocket = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
         }
 
@@ -706,7 +715,28 @@ public final class OccupantSignalProbe {
                 out.flush();
             } else if ("WAKE".equals(cmd)) {
                 probe.onWake();
+                if (standaloneBridge != null) {
+                    standaloneBridge.onWake();
+                }
                 writeFrame(out, "1");
+                out.flush();
+            } else if ("VEHICLE_READ".equals(cmd) && standaloneBridge != null) {
+                CabinState c = probe.readCabinState();
+                Map<String, String> v = standaloneBridge.readVehicleMap(c);
+                writeFrame(out, StandaloneVehicleBridge.encodeVehicleMap(v));
+                out.flush();
+            } else if ("VEHICLE_CMD".equals(cmd) && standaloneBridge != null) {
+                String cName = readFrame(in);
+                String a0 = readFrame(in);
+                String a1 = readFrame(in);
+                writeFrame(out, standaloneBridge.executeCommand(cName, a0, a1));
+                out.flush();
+            } else if ("GET_SETTINGS".equals(cmd) && standaloneBridge != null) {
+                writeFrame(out, standaloneBridge.loadSettingsJson());
+                out.flush();
+            } else if ("SAVE_SETTINGS".equals(cmd) && standaloneBridge != null) {
+                String json = readFrame(in);
+                writeFrame(out, standaloneBridge.saveSettingsJson(json) ? "1" : "0");
                 out.flush();
             }
         }
@@ -781,6 +811,70 @@ public final class OccupantSignalProbe {
                 readFrame(in);
             } catch (Throwable ignored) {
                 fallbackProbe.onWake();
+            } finally {
+                try { s.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        public Map<String, String> queryVehicleReadings() throws IOException {
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress("127.0.0.1", port), 500);
+                s.setSoTimeout(2500);
+                DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 128));
+                DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 512));
+                writeFrame(out, "VEHICLE_READ");
+                out.flush();
+                return StandaloneVehicleBridge.decodeVehicleMap(readFrame(in));
+            } finally {
+                try { s.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        public String executeVehicleCommand(String cmd, String... args) throws IOException {
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress("127.0.0.1", port), 500);
+                s.setSoTimeout(3500);
+                DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 128));
+                DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 256));
+                writeFrame(out, "VEHICLE_CMD");
+                writeFrame(out, cmd == null ? "" : cmd);
+                writeFrame(out, (args != null && args.length > 0 && args[0] != null) ? args[0] : "");
+                writeFrame(out, (args != null && args.length > 1 && args[1] != null) ? args[1] : "");
+                out.flush();
+                return readFrame(in);
+            } finally {
+                try { s.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        public String queryStandaloneSettings() throws IOException {
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress("127.0.0.1", port), 400);
+                s.setSoTimeout(2000);
+                DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 64));
+                DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 512));
+                writeFrame(out, "GET_SETTINGS");
+                out.flush();
+                return readFrame(in);
+            } finally {
+                try { s.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        public boolean saveStandaloneSettings(String json) throws IOException {
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress("127.0.0.1", port), 400);
+                s.setSoTimeout(2500);
+                DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 512));
+                DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 64));
+                writeFrame(out, "SAVE_SETTINGS");
+                writeFrame(out, json == null ? "{}" : json);
+                out.flush();
+                return "1".equals(readFrame(in));
             } finally {
                 try { s.close(); } catch (Throwable ignored) {}
             }

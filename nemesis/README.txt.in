@@ -1,0 +1,15 @@
+@NAME@ @VERSION@ (NEMESIS / HMG-API USB Installer)
+========================================================
+
+Works on both standalone NEMESIS (1.16 / 1.17+) and HMG-API Gen5W head units.
+
+USB Install (NEMESIS):
+  1. Extract this zip to the root of a FAT32 or exFAT USB flash drive so
+     NEMESIS.data and packages/ sit at the top level of the stick.
+  2. With Android booted on the head unit, plug the USB drive into the car's
+     data USB port and accept the install prompt.
+  3. Open "Comfort" from All Apps or tap "Launch" in NEMESIS Manager.
+
+USB Install (HMG-API App):
+  - This archive also includes HMGAPI/updates/@ID@-v@VERSION@.zip so you can
+    install directly from the HMG-API app -> Updates tab as well.

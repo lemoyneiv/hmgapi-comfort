@@ -1,11 +1,12 @@
 package dev.lemoyne.comfort;
 
+import java.io.File;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Off-car unit tests for ComfortPolicy, ComfortConfig, and OccupantSignalProbe.
+ * Off-car unit tests for ComfortPolicy, ComfortConfig, OccupantSignalProbe, and StandaloneVehicleBridge.
  */
 public final class ComfortPolicyTest {
     private static int fail;
@@ -679,18 +680,18 @@ public final class ComfortPolicyTest {
                 "Passenger detected (30°C): passenger vent medium -> seat_vent passenger medium",
                 metricBoarding.summary + " -> " + actions(metricBoarding.actions));
 
-        // 24. Cold-boot projection runway, silent dark-standby gating, /proc/net/tcp & public state.json
+        // 24. Cold-boot projection runway, silent parked standby gating, /proc/net/tcp & public state.json
         check("Silent standby: Bluelink Remote Climate (pwrSt=6, mobisSleeping=1, ignOn=1, standalone) stays silent to preserve startup_notice",
                 true, ComfortPolicy.isSilentParkedStandby(false, 6, 1, 1));
-        check("Silent standby: Bluelink Remote Climate (pwrSt=6, mobisSleeping=1, ignOn=1, with standby marker) stays silent",
+        check("Silent standby: Bluelink Remote Climate (pwrSt=6, mobisSleeping=1, ignOn=1, with standby hold) stays silent",
                 true, ComfortPolicy.isSilentParkedStandby(true, 6, 1, 1));
         check("Silent standby: pressing Start after Remote Climate (pwrSt=0, mobisSleeping=0, ignOn=1) wakes immediately",
                 false, ComfortPolicy.isSilentParkedStandby(false, 0, 0, 1));
         check("Silent standby: active drive with Radio/AV-Off (pwrSt=0, mobisSleeping=1, ignOn=1) stays active",
                 false, ComfortPolicy.isSilentParkedStandby(false, 0, 1, 1));
-        check("Silent standby: active drive (pwrSt=0, ignOn=1) overrides stale standby marker",
+        check("Silent standby: active drive (pwrSt=0, ignOn=1) overrides stale standby hold",
                 false, ComfortPolicy.isSilentParkedStandby(true, 0, 0, 1));
-        check("Silent standby: OpenLink /dev/.openlink-bt marker suppresses parked silent wake",
+        check("Silent standby: externalStandbyHold=true suppresses parked silent wake",
                 true, ComfortPolicy.isSilentParkedStandby(true, -1, 0, 0));
         check("Silent standby: Mobis BlackScreen/AV-Off (mobisSleeping=1, ignOn=0) is silent",
                 true, ComfortPolicy.isSilentParkedStandby(false, 1, 1, 0));
@@ -820,6 +821,131 @@ public final class ComfortPolicyTest {
         guard.requestImmediateFlush(6_020L);
         check("SettingsSyncGuard: onPause immediate flush makes pending save due immediately",
                 0L, guard.msUntilNextSave(6_020L));
+
+        // 26. StandaloneVehicleBridge & LoopbackServer/Client standalone NEMESIS RPCs
+        try {
+            final int[] simEv = { 1 };
+            final int[] simPark = { 1 };
+            final int[] simChg = { 0 };
+            final int[] simWheel = { 0 };
+            final int[] simConsentCalls = { 0 };
+            final Map<String, Integer> simSeatState = new LinkedHashMap<String, Integer>();
+            simSeatState.put("driver", 8);      // 3-step heat high -> 3
+            simSeatState.put("passenger", 4);   // 3-step vent medium -> 2
+            simSeatState.put("rear_left", 8);   // 2-step heat high -> 2
+            simSeatState.put("rear_right", 2);  // 2-step off -> 0
+
+            StandaloneVehicleBridge.Backend mockBackend = new StandaloneVehicleBridge.Backend() {
+                @Override public int readEvReady() { return simEv[0]; }
+                @Override public int readGearPark() { return simPark[0]; }
+                @Override public int readChargingStatus() { return simChg[0]; }
+                @Override public int readSeatState(String seat) {
+                    Integer v = simSeatState.get(seat);
+                    return v == null ? -1 : v.intValue();
+                }
+                @Override public int readSeatOption(String seat) {
+                    return seat.startsWith("rear") ? 1 : 2; // rear=2-step, front=3-step
+                }
+                @Override public void setSeatStep(String seat, int step) {
+                    simSeatState.put(seat, step);
+                }
+                @Override public void setWheelHeat(int on) {
+                    simWheel[0] = on;
+                }
+                @Override public void hideConsentScreen() {
+                    simConsentCalls[0]++;
+                }
+            };
+
+            File tmpDir = new File(System.getProperty("java.io.tmpdir"),
+                    "comfort-standalone-test-" + System.nanoTime());
+            tmpDir.mkdirs();
+            File priFile = new File(tmpDir, "state/settings.json");
+            File fbFile = new File(tmpDir, "fallback-settings.json");
+
+            final StandaloneVehicleBridge bridge =
+                    new StandaloneVehicleBridge(mockBackend, priFile, fbFile, false);
+            final OccupantSignalProbe.CabinState liveCabin = new OccupantSignalProbe.CabinState(
+                    seatedBuckled,
+                    "24.0",
+                    "-4.4",
+                    "0",
+                    1,
+                    1,
+                    1,
+                    0,
+                    false,
+                    OccupantSignalProbe.SeatCapabilities.ALL_EQUIPPED,
+                    OccupantSignalProbe.TEMP_UNIT_F);
+
+            Map<String, String> vMap = bridge.readVehicleMap(liveCabin);
+            check("StandaloneVehicleBridge: readVehicleMap maps 3-step & 2-step seats and CabinState",
+                    "1/1/0/24.0/-4.4/0/3/0/0/2/2/0",
+                    vMap.get("hv.ready") + "/" + vMap.get("gear.park") + "/" + vMap.get("charging")
+                            + "/" + vMap.get("outside_temp_f") + "/" + vMap.get("outside_temp")
+                            + "/" + vMap.get("wheel_heat")
+                            + "/" + vMap.get("seat_heat.driver") + "/" + vMap.get("seat_vent.driver")
+                            + "/" + vMap.get("seat_heat.passenger") + "/" + vMap.get("seat_vent.passenger")
+                            + "/" + vMap.get("seat_heat.rear_left") + "/" + vMap.get("seat_heat.rear_right"));
+
+            check("StandaloneVehicleBridge: refuses rear_left medium on 2-step seat",
+                    true, bridge.executeCommand("seat_heat", "rear_left", "medium").startsWith("ERR:refused:"));
+            check("StandaloneVehicleBridge: refuses rear ventilation",
+                    true, bridge.executeCommand("seat_vent", "rear_left", "low").startsWith("ERR:refused:"));
+            check("StandaloneVehicleBridge: startup_notice dismiss succeeds in Park",
+                    "OK:ok startup notice dismissed/1",
+                    bridge.executeCommand("startup_notice", "dismiss", "") + "/" + simConsentCalls[0]);
+            check("StandaloneVehicleBridge: startup_notice dismiss refuses second call before wake",
+                    "ERR:refused: once per start",
+                    bridge.executeCommand("startup_notice", "dismiss", ""));
+            bridge.onWake();
+            simPark[0] = 0;
+            check("StandaloneVehicleBridge: startup_notice dismiss refuses when out of Park",
+                    "ERR:refused: the car isn't in P",
+                    bridge.executeCommand("startup_notice", "dismiss", ""));
+            simPark[0] = 1;
+
+            OccupantSignalProbe standaloneProbe = new OccupantSignalProbe(new OccupantSignalProbe.SignalSource() {
+                @Override public OccupantSignalProbe.PassengerPresence readPassengerPresence() { return seatedBuckled; }
+                @Override public OccupantSignalProbe.CabinState readCabinState() { return liveCabin; }
+                @Override public int readMobisSleepingFast() { return 0; }
+                @Override public void onWake() {}
+            });
+
+            OccupantSignalProbe.LoopbackServer sbSrv =
+                    new OccupantSignalProbe.LoopbackServer(standaloneProbe, 0, bridge);
+            sbSrv.start();
+            try {
+                OccupantSignalProbe.LoopbackClient sbCli =
+                        new OccupantSignalProbe.LoopbackClient(sbSrv.getLocalPort(), plainProbe);
+                Map<String, String> overWire = sbCli.queryVehicleReadings();
+                check("Loopback standalone: VEHICLE_READ returns 16 vehicle keys over TCP",
+                        "16/3/2",
+                        overWire.size() + "/" + overWire.get("seat_heat.driver") + "/" + overWire.get("seat_vent.passenger"));
+                String cmdRes = sbCli.executeVehicleCommand("seat_heat", "passenger", "medium");
+                check("Loopback standalone: VEHICLE_CMD updates passenger seat_heat medium (step 7)",
+                        "OK:ok passenger seat heat medium/7",
+                        cmdRes + "/" + simSeatState.get("passenger"));
+                String wheelRes = sbCli.executeVehicleCommand("wheel_heat", "on");
+                check("Loopback standalone: VEHICLE_CMD turns wheel_heat on",
+                        "OK:ok wheel heat on/1",
+                        wheelRes + "/" + simWheel[0]);
+                check("Loopback standalone: GET_SETTINGS defaults to {}",
+                        "{}", sbCli.queryStandaloneSettings());
+                boolean saved = sbCli.saveStandaloneSettings("{\"heat_high_f\":22,\"vent_enabled\":true}");
+                check("Loopback standalone: SAVE_SETTINGS + GET_SETTINGS round-trips JSON",
+                        "true:{\"heat_high_f\":22,\"vent_enabled\":true}",
+                        saved + ":" + sbCli.queryStandaloneSettings());
+            } finally {
+                sbSrv.stop();
+                priFile.delete();
+                new File(tmpDir, "state").delete();
+                fbFile.delete();
+                tmpDir.delete();
+            }
+        } catch (Exception e) {
+            check("StandaloneVehicleBridge & LoopbackServer test threw no exception", "none", e.toString());
+        }
 
         System.exit(fail);
     }

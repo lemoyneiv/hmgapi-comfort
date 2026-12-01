@@ -1,0 +1,57 @@
+#!/system/bin/sh
+# Adaptive NEMESIS preuninstall for Comfort & Startup (comfort.gen5w).
+# Preserves state/settings.json across in-place NEMESIS updates; cleans up on uninstall.
+umask 022
+H=${ROOT:-}/system/bin/hmgapid
+ID=$(cat mod/id)
+PKG=comfort.gen5w
+STAGE=${ROOT:-}/data/local/tmp/nemesis/stage/$PKG
+BAK=${ROOT:-}/data/local/tmp/comfort-settings.bak
+
+caller=$(cat /proc/$PPID/cmdline 2>/dev/null)
+case $caller in
+    *uninstall*) ;;
+    *)
+        if grep -q "^id=$PKG\$" "$STAGE/NEMESIS.data" 2>/dev/null; then
+            if [ -f "$PWD/state/settings.json" ]; then
+                mkdir -p "${ROOT:-}/data/local/tmp"
+                cp "$PWD/state/settings.json" "$BAK"
+            fi
+            rm -f "$PWD/standalone/enabled"
+            echo "update: $ID stays installed, the new package updates it"
+            exit 0
+        fi ;;
+esac
+
+rm -f "$BAK"
+MODE=$(cat "$PWD/mode" 2>/dev/null)
+if [ "$MODE" = standalone ] || [ -d "$PWD/standalone" ]; then
+    rm -f "$PWD/standalone/enabled"
+    if [ ! -d "${ROOT:-}/data/hmgapi/mods/$ID" ] && [ -z "$ROOT" ] && [ "$(getprop sys.boot_completed)" = 1 ]; then
+        pm uninstall dev.lemoyne.comfort >/dev/null 2>&1 || true
+    fi
+fi
+
+M=${ROOT:-}/data/hmgapi/mods/$ID
+if [ -d "$M" ]; then
+    if [ ! -x "$H" ]; then
+        rm -rf "$M"
+        echo "HMG-API isn't installed: removed $ID from /data/hmgapi/mods"
+        exit 0
+    fi
+    "$H" ping >/dev/null 2>&1 || "$H" daemon >/dev/null 2>&1
+    "$H" engine remove "$ID" --from-nemesis || {
+        echo "HMG-API didn't remove $ID (see above): nothing changed, the package stays"
+        exit 1
+    }
+    if ! "$H" engine apply; then
+        echo "WARNING: $ID is removed from HMG-API, but its files aren't back to stock yet: open the HMG-API app and tap Apply changes"
+        exit 0
+    fi
+    "$H" engine apps >/dev/null 2>&1 || true
+    echo "removed $ID; restart the head unit if HMG-API says so above"
+    exit 0
+fi
+
+echo "removed $ID"
+exit 0

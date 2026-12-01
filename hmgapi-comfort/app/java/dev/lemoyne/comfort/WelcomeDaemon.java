@@ -29,7 +29,6 @@ public final class WelcomeDaemon {
     private static final String MOD_ID = "hmgapi-comfort";
     private static final File STATE_FILE = new File("/data/hmgapi/public/state.json");
     private static final File WAKE_FILE = new File("/data/hmgapi/public/wake");
-    private static final File OPENLINK_BT_FILE = new File("/dev/.openlink-bt");
 
     private static Method getPropMethod;
     private static Object cachedAm;
@@ -37,11 +36,13 @@ public final class WelcomeDaemon {
     private static int cachedStartServiceArity;
 
     private static volatile OccupantSignalProbe activeProbe;
+    private static volatile StandaloneVehicleBridge activeStandaloneBridge;
     private static volatile OccupantSignalProbe.LoopbackServer activeServer;
     private static volatile boolean modDisabled = false;
     private static boolean welcomeDismiss = true;
     private static int welcomeDelayMs = 0;
     private static long lastStateMtime = -1L;
+    private static long lastStandaloneMtime = -1L;
 
     private WelcomeDaemon() {}
 
@@ -98,14 +99,15 @@ public final class WelcomeDaemon {
                 int ms = p == null ? -1 : p.readMobisSleepingFast();
                 int ign = p == null ? -1 : p.readIgnStatusFast();
                 int pwr = p == null ? -1 : p.readPowerStatusFast();
-                boolean silentNow = ComfortPolicy.isSilentParkedStandby(
-                        OPENLINK_BT_FILE.isFile(), pwr, ms, ign);
+                boolean silentNow = ComfortPolicy.isSilentParkedStandby(pwr, ms, ign);
 
                 if (ms == 0 || ms == 1) {
                     if (lastMobisSleeping == 1 && ms == 0) {
                         mobisWoke = true;
                     } else if (lastMobisSleeping == 0 && ms == 1 && ign != 1 && p != null) {
                         p.onWake();
+                        StandaloneVehicleBridge sb = activeStandaloneBridge;
+                        if (sb != null) sb.onWake();
                     }
                     lastMobisSleeping = ms;
                 }
@@ -130,6 +132,10 @@ public final class WelcomeDaemon {
                 if (p != null) {
                     p.onWake();
                 }
+                StandaloneVehicleBridge sb = activeStandaloneBridge;
+                if (sb != null) {
+                    sb.onWake();
+                }
                 if (startComfortServiceDirect(ComfortService.ACTION_MOBIS_SCREEN_ON)) {
                     serviceStartedOnce = true;
                     lastStartAttemptMs = now;
@@ -147,8 +153,7 @@ public final class WelcomeDaemon {
                         int pwrAfter = p.readPowerStatusFast();
                         if (msAfter == 0 || msAfter == 1) lastMobisSleeping = msAfter;
                         if (ignAfter == 0 || ignAfter == 1) lastIgnOn = ignAfter;
-                        wasSilent = ComfortPolicy.isSilentParkedStandby(
-                                OPENLINK_BT_FILE.isFile(), pwrAfter, msAfter, ignAfter);
+                        wasSilent = ComfortPolicy.isSilentParkedStandby(pwrAfter, msAfter, ignAfter);
                     }
                 }
                 continue;
@@ -197,7 +202,7 @@ public final class WelcomeDaemon {
         int pwr = p == null ? -1 : p.readPowerStatusFast();
         int ms = p == null ? -1 : p.readMobisSleepingFast();
         int ign = p == null ? -1 : p.readIgnStatusFast();
-        return ComfortPolicy.isSilentParkedStandby(OPENLINK_BT_FILE.isFile(), pwr, ms, ign);
+        return ComfortPolicy.isSilentParkedStandby(pwr, ms, ign);
     }
 
     private static void dismissWithRetry(String trigger, boolean coldBoot) {
@@ -219,9 +224,42 @@ public final class WelcomeDaemon {
                 log("welcome fast-path (" + trigger + "): mod disabled");
                 return;
             }
+            if (!welcomeDismiss) {
+                log("welcome fast-path (" + trigger + "): welcome_dismiss turned off");
+                return;
+            }
             if (isSilentWakeNow()) {
                 log("welcome fast-path (" + trigger + "): skipped (silent standby)");
                 return;
+            }
+            if (!StandaloneVehicleBridge.isHmgApiComfortActive()) {
+                StandaloneVehicleBridge sb = activeStandaloneBridge;
+                if (sb != null) {
+                    String wire = sb.executeCommand("startup_notice", "dismiss", "");
+                    if (wire.startsWith("OK:")) {
+                        log("welcome fast-path (" + trigger + ", standalone attempt " + attempt + ") -> "
+                                + wire.substring(3));
+                        return;
+                    }
+                    String msg = wire.startsWith("ERR:") ? wire.substring(4) : wire;
+                    if (msg.contains("once per start")) {
+                        log("welcome fast-path (" + trigger + "): " + msg);
+                        return;
+                    }
+                    if (msg.contains("isn't in P") || msg.contains("not in P")) {
+                        if (ComfortPolicy.isConfirmedOutOfPark(sb.readVehicleMap(null))) {
+                            confirmedOutOfPark++;
+                            if (confirmedOutOfPark >= 3) {
+                                log("welcome fast-path (" + trigger + "): " + msg);
+                                return;
+                            }
+                        } else {
+                            confirmedOutOfPark = 0;
+                        }
+                    }
+                }
+                sleepQuietly(retryMs);
+                continue;
             }
             try {
                 HmgApi api = HmgApi.connect().timeout(5000);
@@ -324,10 +362,13 @@ public final class WelcomeDaemon {
     private static void startProbeServer() {
         OccupantSignalProbe probe = new OccupantSignalProbe(
                 new OccupantSignalProbe.ReflectionGen5wSignalSource(new CabinPushBridge()));
+        StandaloneVehicleBridge standaloneBridge = new StandaloneVehicleBridge();
         activeProbe = probe;
+        activeStandaloneBridge = standaloneBridge;
         try {
             OccupantSignalProbe.LoopbackServer srv =
-                    new OccupantSignalProbe.LoopbackServer(probe, OccupantSignalProbe.DEFAULT_PORT);
+                    new OccupantSignalProbe.LoopbackServer(
+                            probe, OccupantSignalProbe.DEFAULT_PORT, standaloneBridge);
             srv.start();
             activeServer = srv;
             log("cabin telemetry bridge listening on 127.0.0.1:" + OccupantSignalProbe.DEFAULT_PORT);
@@ -337,6 +378,22 @@ public final class WelcomeDaemon {
     }
 
     private static void refreshSettings(boolean force) {
+        if (!StandaloneVehicleBridge.isHmgApiComfortActive()) {
+            StandaloneVehicleBridge sb = activeStandaloneBridge;
+            if (sb == null) return;
+            long smtime = sb.settingsLastModified();
+            if (!force && smtime == lastStandaloneMtime) return;
+            modDisabled = false;
+            try {
+                JSONObject s = new JSONObject(sb.loadSettingsJson());
+                welcomeDismiss = s.optBoolean("welcome_dismiss", true);
+                int d = s.optInt("welcome_delay_ms", 800);
+                welcomeDelayMs = Math.max(0, Math.min(10000, d));
+                lastStandaloneMtime = smtime;
+            } catch (Throwable ignored) {}
+            return;
+        }
+
         long mtime = STATE_FILE.isFile() ? STATE_FILE.lastModified() : 0L;
         if (!force && mtime == lastStateMtime) return;
         if (mtime > 0L) {

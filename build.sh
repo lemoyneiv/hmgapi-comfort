@@ -19,6 +19,7 @@ VER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"]
 # Locate Android SDK (Linux or macOS Homebrew commandlinetools)
 if [ -z "${ANDROID_HOME:-}" ]; then
     if [ -d "$HOME/Android" ]; then ANDROID_HOME="$HOME/Android"
+    elif [ -d /opt/android-sdk ]; then ANDROID_HOME=/opt/android-sdk
     elif [ -d /opt/homebrew/share/android-commandlinetools ]; then ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
     elif [ -d "$HOME/Library/Android/sdk" ]; then ANDROID_HOME="$HOME/Library/Android/sdk"
     fi
@@ -89,13 +90,12 @@ sh "$HMGAPI_SDK/bin/build-mod.sh" "$MOD" "out/build/$MOD" "out/work/$MOD"
 echo "== 2. Run tests & head-unit script check =="
 sh "$MOD/tools/unit/test.sh"
 HMGAPI_MOD_BUILD="$PWD/out/build/$MOD" sh "$MOD/test.sh"
-sh "$HMGAPI_SDK/bin/check-scripts.sh" "$MOD"
+sh "$HMGAPI_SDK/bin/check-scripts.sh" "$MOD" nemesis
 
-echo "== 3. Sign HMG-API & NEMESIS installable packages =="
+echo "== 3. Sign HMG-API & adaptive NEMESIS installable packages =="
 PKG_OUT=$(HMGAPI_MOD_BUILD="$PWD/out/build/$MOD" sh "$HMGAPI_SDK/bin/mkmodpkg.sh" "$MOD" "$HMGAPI_KEY")
 echo "$PKG_OUT"
 SIGNED_ZIP=$(echo "$PKG_OUT" | tail -1)
-sh "$HMGAPI_SDK/bin/mknemesismod.sh" "$SIGNED_ZIP"
 
 mkdir -p dist
 HMGAPI_ZIP="dist/${MOD}-v${VER}.zip"
@@ -104,65 +104,114 @@ NEM_PKG="dist/${MOD}-v${VER}-nemesis-package.zip"
 NEM_USB="dist/${MOD}-v${VER}-nemesis-usb.zip"
 
 cp "$SIGNED_ZIP" "$HMGAPI_ZIP"
-cp "out/dist/${MOD}-${VER}-nemesis-package.zip" "$NEM_PKG"
-cp "out/dist/${MOD}-${VER}-nemesis.zip" "$NEM_USB"
 UUID=$(java -cp "$HMGAPI_SDK/lib/hmgapi-engine.jar" hmgapi.engine.Signing uuid "${HMGAPI_KEY}.pub")
 
-# Replace bin/open.sh in NEMESIS package so NEMESIS Manager -> Launch opens Comfort directly,
-# preserve settings across author-key/APK cert rotations, and wrap the HMG-API USB stick zip.
-python3 - "$MOD" "$VER" "$HMGAPI_ZIP" "$HMGAPI_USB" "$NEM_PKG" "$NEM_USB" "$UUID" <<'PY'
-import os, sys, zipfile
+python3 - "$MOD" "$VER" "out/build/$MOD" "$HMGAPI_ZIP" "$HMGAPI_USB" "$NEM_PKG" "$NEM_USB" "$UUID" <<'PY'
+import json, os, re, sys, zipfile
 
-mod, ver, hmg_zip, hmg_usb, nem_pkg, nem_usb, uuid = sys.argv[1:8]
+mod_id, ver, build_dir, hmg_zip, hmg_usb, nem_pkg, nem_usb, uuid = sys.argv[1:9]
+pkg_id = "comfort.gen5w"
+tpl_dir = "nemesis"
 
-def read_from_zip(path, member):
-    with zipfile.ZipFile(path, "r") as z:
-        return z.read(member)
+def nemesis_package_version(v):
+    if re.fullmatch(r"[0-9]+(\.[0-9]+)*", v):
+        return v
+    m = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)-(alpha|beta|rc)\.(0|[1-9][0-9]*)", v)
+    if not m:
+        sys.exit(f"Unsupported version format: {v}")
+    x, y, z = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    tag = {"alpha": "97", "beta": "98", "rc": "99"}[m.group(4)]
+    n = m.group(5)
+    if z > 0:
+        return f"{x}.{y}.{z - 1}.{tag}.{n}"
+    if y > 0:
+        return f"{x}.{y - 1}.{tag}.{n}"
+    return f"{x - 1}.{tag}.{n}"
 
-def swap_in_zip(path, member, new_bytes):
-    with zipfile.ZipFile(path, "r") as z:
-        items = [(i, z.read(i)) for i in z.infolist()]
-    with zipfile.ZipFile(path, "w") as z:
-        for info, data in items:
-            z.writestr(info, new_bytes if info.filename == member else data)
+def clean_text(s, max_len):
+    c = " ".join(str(s).replace('"', "'").split())
+    return c if len(c) <= max_len else c[:max_len - 3].rstrip() + "..."
 
-post_sh = read_from_zip(nem_pkg, "scripts/postinstall.sh").decode("utf-8")
-old_block = """new=yes
-[ -d "${ROOT:-}/data/hmgapi/mods/$ID" ] && new=no
-if ! "$H" engine install "$PWD/mod/package.zip" $any --from-nemesis; then"""
-new_block = f"""was_off=0
-if [ -d "${{ROOT:-}}/data/hmgapi/mods/$ID" ] && ! grep -q "{uuid}" "${{ROOT:-}}/data/hmgapi/mods/$ID/META-HMGAPI/manifest.json" 2>/dev/null; then
-    [ -f "${{ROOT:-}}/data/hmgapi/mods/$ID/.disabled" ] && was_off=1
-    "$H" engine remove "$ID" --from-nemesis >/dev/null 2>&1
-    if [ "$(getprop sys.boot_completed)" = 1 ]; then
-        pm uninstall dev.lemoyne.comfort >/dev/null 2>&1
-    fi
-fi
-new=yes
-[ -d "${{ROOT:-}}/data/hmgapi/mods/$ID" ] && new=no
-if ! "$H" engine install "$PWD/mod/package.zip" $any --from-nemesis; then"""
-assert old_block in post_sh, "unexpected postinstall.sh template"
-post_sh = post_sh.replace(old_block, new_block, 1)
-post_sh = post_sh.replace(
-    'if ! r=$("$H" engine apply 2>&1); then',
-    '[ "$was_off" = 1 ] && : > "${ROOT:-}/data/hmgapi/mods/$ID/.disabled"\nif ! r=$("$H" engine apply 2>&1); then',
-    1,
+def add_entry(z, arcname, data, exec_bit=False, stored=False):
+    zi = zipfile.ZipInfo(arcname, (2026, 1, 1, 0, 0, 0))
+    zi.create_system = 3
+    zi.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+    zi.external_attr = (0o100755 if exec_bit else 0o100644) << 16
+    z.writestr(zi, data)
+
+def read_lf(path):
+    with open(path, "rb") as f:
+        return f.read().replace(b"\r\n", b"\n")
+
+mod_meta = json.load(open(os.path.join(mod_id, "mod.json"), encoding="utf-8"))
+name = clean_text(mod_meta.get("name") or mod_id, 64)
+short_desc = clean_text("Startup notice dismiss & 3-tier climate (NEMESIS or HMG-API)", 64)
+detail_desc = clean_text(
+    f"{name} {ver}: automatic Park startup notice dismissal, 3-tier cold/warm seat & wheel "
+    f"climate, passenger detection, and M3 UI. Works standalone on NEMESIS or with HMG-API.",
+    256,
 )
+repl = {
+    "ID": mod_id,
+    "VERSION": ver,
+    "PACKAGE_ID": pkg_id,
+    "PACKAGE_VERSION": nemesis_package_version(ver),
+    "NAME": name,
+    "SHORT_DESC": short_desc,
+    "DETAILED_DESC": detail_desc,
+    "AUTHOR_UUID": uuid,
+}
+
+def fill_tpl(rel):
+    txt = open(os.path.join(tpl_dir, rel), "r", encoding="utf-8").read()
+    for k, v in repl.items():
+        txt = txt.replace(f"@{k}@", v)
+    return txt.replace("\r\n", "\n").encode("utf-8")
+
+apk_path = os.path.join(build_dir, "app", "Comfort.apk")
+icon_path = os.path.join(mod_id, "icons", "icon.png")
+open_sh_path = os.path.join(mod_id, "open.sh")
+assert os.path.isfile(apk_path), f"missing {apk_path}"
+assert os.path.isfile(icon_path), f"missing {icon_path}"
+
+signed_bytes = open(hmg_zip, "rb").read()
+post_bytes = fill_tpl("scripts/postinstall.sh")
+
 os.makedirs("out/work", exist_ok=True)
 with open("out/work/postinstall-check.sh", "wb") as f:
-    f.write(post_sh.encode("utf-8"))
-swap_in_zip(nem_pkg, "scripts/postinstall.sh", post_sh.encode("utf-8"))
+    f.write(post_bytes)
 
-open_sh = os.path.join(mod, "open.sh")
-if os.path.isfile(open_sh):
-    swap_in_zip(nem_pkg, "bin/open.sh", open(open_sh, "rb").read())
-swap_in_zip(nem_usb, f"packages/hmgapi.{mod}.zip", open(nem_pkg, "rb").read())
+pkg_entries = [
+    ("NEMESIS.data", fill_tpl("NEMESIS.data.in"), False, False),
+    ("app/Comfort.apk", open(apk_path, "rb").read(), False, True),
+    ("bin/open.sh", read_lf(open_sh_path), True, False),
+    ("bin/service.sh", read_lf(os.path.join(tpl_dir, "bin", "service.sh")), True, False),
+    ("icons/icon.png", open(icon_path, "rb").read(), False, True),
+    ("mod/id", (mod_id + "\n").encode("utf-8"), False, False),
+    ("mod/package.zip", signed_bytes, False, True),
+    ("scripts/postinstall.sh", post_bytes, True, False),
+    ("scripts/preinstall.sh", read_lf(os.path.join(tpl_dir, "scripts", "preinstall.sh")), True, False),
+    ("scripts/preuninstall.sh", read_lf(os.path.join(tpl_dir, "scripts", "preuninstall.sh")), True, False),
+]
+
+with zipfile.ZipFile(nem_pkg, "w", zipfile.ZIP_DEFLATED) as z:
+    for arcname, data, exec_bit, stored in sorted(pkg_entries, key=lambda x: x[0]):
+        add_entry(z, arcname, data, exec_bit=exec_bit, stored=stored)
+
+nem_pkg_bytes = open(nem_pkg, "rb").read()
+usb_desc = f"[nemesis]\nversion=1.1\ntype=install\npath=packages/{pkg_id}.zip\n".encode("utf-8")
+usb_entries = [
+    (f"HMGAPI/updates/{mod_id}-v{ver}.zip", signed_bytes, False, True),
+    ("NEMESIS.data", usb_desc, False, False),
+    ("README.txt", fill_tpl("README.txt.in"), False, False),
+    (f"packages/{pkg_id}.zip", nem_pkg_bytes, False, True),
+]
+with zipfile.ZipFile(nem_usb, "w", zipfile.ZIP_DEFLATED) as z:
+    for arcname, data, exec_bit, stored in usb_entries:
+        add_entry(z, arcname, data, exec_bit=exec_bit, stored=stored)
 
 with zipfile.ZipFile(hmg_usb, "w", zipfile.ZIP_STORED) as z:
-    zi = zipfile.ZipInfo(f"HMGAPI/updates/{mod}-v{ver}.zip", (2026, 1, 1, 0, 0, 0))
-    zi.compress_type = zipfile.ZIP_STORED
-    zi.external_attr = 0o644 << 16
-    z.writestr(zi, open(hmg_zip, "rb").read())
+    add_entry(z, f"HMGAPI/updates/{mod_id}-v{ver}.zip", signed_bytes, exec_bit=False, stored=True)
 PY
 sh "$HMGAPI_SDK/bin/check-scripts.sh" out/work/postinstall-check.sh
 
