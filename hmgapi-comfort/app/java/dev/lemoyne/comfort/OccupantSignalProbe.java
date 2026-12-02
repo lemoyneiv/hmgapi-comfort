@@ -635,6 +635,7 @@ public final class OccupantSignalProbe {
         private final ServerSocket serverSocket;
         private volatile boolean running = true;
         private volatile long lastClientNano = 0L;
+        private Thread acceptThread;
 
         public LoopbackServer(OccupantSignalProbe probe, int port) throws IOException {
             this(probe, port, null);
@@ -646,7 +647,15 @@ public final class OccupantSignalProbe {
                 StandaloneVehicleBridge standaloneBridge) throws IOException {
             this.probe = probe;
             this.standaloneBridge = standaloneBridge;
-            this.serverSocket = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
+            ServerSocket ss = new ServerSocket();
+            try {
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 8);
+            } catch (IOException e) {
+                try { ss.close(); } catch (Throwable ignored) {}
+                throw e;
+            }
+            this.serverSocket = ss;
         }
 
         public int getLocalPort() {
@@ -661,14 +670,15 @@ public final class OccupantSignalProbe {
         }
 
         public void start() {
-            Thread acceptThread = new Thread("ComfortCabinServer") {
+            Thread t = new Thread("ComfortCabinServer") {
                 @Override
                 public void run() {
                     acceptLoop();
                 }
             };
-            acceptThread.setDaemon(true);
-            acceptThread.start();
+            t.setDaemon(true);
+            this.acceptThread = t;
+            t.start();
         }
 
         public void stop() {
@@ -676,6 +686,14 @@ public final class OccupantSignalProbe {
             try {
                 serverSocket.close();
             } catch (Throwable ignored) {}
+            Thread t = this.acceptThread;
+            if (t != null && t != Thread.currentThread()) {
+                try {
+                    t.join(500L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
 
         private void acceptLoop() {

@@ -23,5 +23,5 @@ uid=root
 name=welcome
 kind=sh
 path=bin/service.sh
-uid=system
+uid=root
 mode=background

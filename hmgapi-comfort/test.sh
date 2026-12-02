@@ -74,4 +74,37 @@ eng remove hmgapi-comfort
 check "engine remove succeeds" 0 "$rc"
 eng apply
 check "apply after remove succeeds" 0 "$rc"
+
+# Standalone NEMESIS regression check:
+# Verify [service.0] runs as uid=root and bin/service.sh creates an isolated ANDROID_DATA=$DIR/run/dalvik-cache
+# (never ANDROID_DATA=/data, which fails Dalvik dexopt under UID 1000 on Android 4.4 KitKat).
+NEM_TPL=$(cd "$M/../nemesis" && pwd)
+has "NEMESIS.data.in declares welcome service as uid=root" "uid=root" "$(cat "$NEM_TPL/NEMESIS.data.in")"
+check "NEMESIS.data.in does not run welcome service as uid=system" no "$(grep -q '^uid=system$' "$NEM_TPL/NEMESIS.data.in" && echo yes || echo no)"
+
+SROOT=$T/nemesis-sim
+NPKG=$SROOT/data/nemesis/apps/comfort.gen5w
+mkdir -p "$NPKG/bin" "$NPKG/app" "$NPKG/standalone" "$SROOT/data/dalvik-cache"
+chmod 0500 "$SROOT/data/dalvik-cache"
+cp "$NEM_TPL/bin/service.sh" "$NPKG/bin/service.sh"
+chmod 0755 "$NPKG/bin/service.sh"
+cp "$B/app/Comfort.apk" "$NPKG/app/Comfort.apk"
+: > "$NPKG/standalone/enabled"
+printf 'export BOOTCLASSPATH /system/framework/core.jar:/system/framework/framework.jar\n' > "$SROOT/init.environ.rc"
+cat > "$T/fake_app_process" <<EOF
+#!/bin/sh
+echo "ANDROID_DATA=\$ANDROID_DATA" > "$T/svc_env.txt"
+echo "BOOTCLASSPATH=\$BOOTCLASSPATH" >> "$T/svc_env.txt"
+echo "CLASSPATH=\$CLASSPATH" >> "$T/svc_env.txt"
+echo "ARGS=\$*" >> "$T/svc_env.txt"
+: > "\$ANDROID_DATA/dalvik-cache/dexopt_ok"
+rm -f "$NPKG/standalone/enabled"
+exit 0
+EOF
+chmod 0755 "$T/fake_app_process"
+env -u BOOTCLASSPATH ROOT="$SROOT" COMFORT_APP_PROCESS="$T/fake_app_process" sh "$NPKG/bin/service.sh" >"$T/svc_out.txt" 2>&1
+has "standalone service.sh sets isolated ANDROID_DATA inside comfort.gen5w/run" "ANDROID_DATA=$NPKG/run" "$(cat "$T/svc_env.txt")"
+has "standalone service.sh loads BOOTCLASSPATH from init.environ.rc" "BOOTCLASSPATH=/system/framework/core.jar:/system/framework/framework.jar" "$(cat "$T/svc_env.txt")"
+check "standalone service.sh dexopt succeeds into isolated run/dalvik-cache" yes "$(test -f "$NPKG/run/dalvik-cache/dexopt_ok" && echo yes || echo no)"
+
 exit "$fail"

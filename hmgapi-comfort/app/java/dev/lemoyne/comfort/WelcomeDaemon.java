@@ -43,6 +43,7 @@ public final class WelcomeDaemon {
     private static int welcomeDelayMs = 0;
     private static long lastStateMtime = -1L;
     private static long lastStandaloneMtime = -1L;
+    private static long lastProbeBindAttemptMs = -10_000L;
 
     private WelcomeDaemon() {}
 
@@ -82,6 +83,7 @@ public final class WelcomeDaemon {
             refreshSettings(false);
 
             long now = SystemClock.elapsedRealtime();
+            ensureProbeServerBound(now);
             long gap = currentSleepGap();
             long wakeSeq = readWakeSeq();
             boolean gapWoke = gap - lastSleepGap >= 3000L;
@@ -359,22 +361,30 @@ public final class WelcomeDaemon {
         }
     }
 
-    private static void startProbeServer() {
-        OccupantSignalProbe probe = new OccupantSignalProbe(
-                new OccupantSignalProbe.ReflectionGen5wSignalSource(new CabinPushBridge()));
-        StandaloneVehicleBridge standaloneBridge = new StandaloneVehicleBridge();
-        activeProbe = probe;
-        activeStandaloneBridge = standaloneBridge;
+    private static void ensureProbeServerBound(long now) {
+        if (activeServer != null || now - lastProbeBindAttemptMs < 3000L) {
+            return;
+        }
+        lastProbeBindAttemptMs = now;
         try {
             OccupantSignalProbe.LoopbackServer srv =
                     new OccupantSignalProbe.LoopbackServer(
-                            probe, OccupantSignalProbe.DEFAULT_PORT, standaloneBridge);
+                            activeProbe, OccupantSignalProbe.DEFAULT_PORT, activeStandaloneBridge);
             srv.start();
             activeServer = srv;
             log("cabin telemetry bridge listening on 127.0.0.1:" + OccupantSignalProbe.DEFAULT_PORT);
         } catch (Throwable t) {
             log("cabin telemetry bridge unavailable: " + t);
         }
+    }
+
+    private static void startProbeServer() {
+        OccupantSignalProbe probe = new OccupantSignalProbe(
+                new OccupantSignalProbe.ReflectionGen5wSignalSource(new CabinPushBridge()));
+        StandaloneVehicleBridge standaloneBridge = new StandaloneVehicleBridge();
+        activeProbe = probe;
+        activeStandaloneBridge = standaloneBridge;
+        ensureProbeServerBound(SystemClock.elapsedRealtime());
     }
 
     private static void refreshSettings(boolean force) {

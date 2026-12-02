@@ -936,6 +936,17 @@ public final class ComfortPolicyTest {
                 check("Loopback standalone: SAVE_SETTINGS + GET_SETTINGS round-trips JSON",
                         "true:{\"heat_high_f\":22,\"vent_enabled\":true}",
                         saved + ":" + sbCli.queryStandaloneSettings());
+                int boundPort = sbSrv.getLocalPort();
+                sbSrv.stop();
+                OccupantSignalProbe.LoopbackServer rebound =
+                        new OccupantSignalProbe.LoopbackServer(standaloneProbe, boundPort, bridge);
+                rebound.start();
+                try {
+                    check("Loopback standalone: SO_REUSEADDR allows immediate rebind on same port",
+                            "true", String.valueOf(sbCli.pingDaemon()));
+                } finally {
+                    rebound.stop();
+                }
             } finally {
                 sbSrv.stop();
                 priFile.delete();

@@ -239,6 +239,8 @@ public final class ComfortEngine {
     private long lastEngineWakeSeq = Long.MIN_VALUE;
     private int lastEngineMobisSleeping = -1;
     private boolean showingAccStandbyNote;
+    private int missedStandalonePings;
+    private long lastStandaloneKickMs = -60_000L;
 
     private ComfortEngine(Context appContext) {
         this.appContext = appContext;
@@ -615,6 +617,42 @@ public final class ComfortEngine {
         return cabin;
     }
 
+    private void maybeKickStandaloneDaemon() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastStandaloneKickMs < 30_000L) {
+            return;
+        }
+        lastStandaloneKickMs = now;
+        Thread kick = new Thread("ComfortDaemonKick") {
+            @Override
+            public void run() {
+                String nem = new File("/system/xbin/nemesis").canExecute()
+                        ? "/system/xbin/nemesis"
+                        : "/system/bin/nemesis";
+                if (!new File(nem).canExecute()) {
+                    return;
+                }
+                Process p = null;
+                try {
+                    p = new ProcessBuilder(
+                            nem, "root", "-c",
+                            nem + " service start comfort.gen5w/welcome")
+                            .redirectErrorStream(true)
+                            .start();
+                    p.getOutputStream().close();
+                    p.waitFor();
+                } catch (Throwable ignored) {
+                } finally {
+                    if (p != null) {
+                        try { p.destroy(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        };
+        kick.setDaemon(true);
+        kick.start();
+    }
+
     private void wakeWorker() {
         synchronized (wakeLock) {
             wakeSignaled = true;
@@ -776,11 +814,16 @@ public final class ComfortEngine {
                     }
                 } else {
                     if (!occupancyClient.pingDaemon()) {
+                        missedStandalonePings++;
+                        if (missedStandalonePings >= 2) {
+                            maybeKickStandaloneDaemon();
+                        }
                         connected = false;
                         notifyListeners();
                         waitQuietly(1500L);
                         continue;
                     }
+                    missedStandalonePings = 0;
                     connected = true;
                 }
 

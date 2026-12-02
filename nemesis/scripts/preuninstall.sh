@@ -8,6 +8,20 @@ PKG=comfort.gen5w
 STAGE=${ROOT:-}/data/local/tmp/nemesis/stage/$PKG
 BAK=${ROOT:-}/data/local/tmp/comfort-settings.bak
 
+stop_welcome_daemon() {
+    [ -z "$ROOT" ] || return 0
+    for _pf in /proc/[0-9]*/cmdline; do
+        [ -f "$_pf" ] || continue
+        _cmd=$(cat "$_pf" 2>/dev/null)
+        case "$_cmd" in
+            *comfort.welcome*)
+                _pid=${_pf#/proc/}
+                _pid=${_pid%/cmdline}
+                kill "$_pid" >/dev/null 2>&1 || true ;;
+        esac
+    done
+}
+
 caller=$(cat /proc/$PPID/cmdline 2>/dev/null)
 case $caller in
     *uninstall*) ;;
@@ -18,15 +32,17 @@ case $caller in
                 cp "$PWD/state/settings.json" "$BAK"
             fi
             rm -f "$PWD/standalone/enabled"
+            stop_welcome_daemon
             echo "update: $ID stays installed, the new package updates it"
             exit 0
         fi ;;
 esac
 
-rm -f "$BAK"
+rm -f "$BAK" "${ROOT:-}/data/local/tmp/comfort-standalone-settings.json"
 MODE=$(cat "$PWD/mode" 2>/dev/null)
 if [ "$MODE" = standalone ] || [ -d "$PWD/standalone" ]; then
     rm -f "$PWD/standalone/enabled"
+    stop_welcome_daemon
     if [ ! -d "${ROOT:-}/data/hmgapi/mods/$ID" ] && [ -z "$ROOT" ] && [ "$(getprop sys.boot_completed)" = 1 ]; then
         pm uninstall dev.lemoyne.comfort >/dev/null 2>&1 || true
     fi
