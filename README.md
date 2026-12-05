@@ -4,7 +4,6 @@ A **Material Design 3** cabin comfort & startup automation app for **Hyundai, Ki
 
 Automatically dismisses the infotainment startup confirmation screen across cold boots and QuickBoot wakes, warms your seats and steering wheel across 3 customizable winter temperature tiers, ventilates front seats across 3 summer cooling tiers, and gives you a native two-pane **Material Design 3** dashboard right on your car's `1920×720` display.
 
-> **Looking for the full one-tap US Ioniq 5 bundle?** Comfort & Startup is also included in **[`gen5w-suite`](https://github.com/lemoyneiv/gen5w-suite)**. This repository provides **standalone packages** for **NEMESIS** (`comfort.gen5w`, zero HMG-API required) and **HMG-API** (`hmgapi-comfort`) on any Gen5W vehicle.
 
 ---
 
